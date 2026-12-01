@@ -13,7 +13,7 @@ st.caption("Calls the FastAPI /transcribe endpoint. No local Whisper model is lo
 with st.sidebar:
     endpoint = st.text_input("API base URL", os.getenv("STT_ENDPOINT", "http://localhost:8000"))
     api_key = st.text_input("x-api-key", type="password", value=os.getenv("STT_API_KEY", ""))
-    st.markdown("**Endpoints**: `/transcribe`, `/health`, `/transcriptions/{call_id}`")
+    st.markdown("**Endpoints**: `/transcribe`, `/health` (`/transcriptions/{call_id}` unavailable in stateless mode)")
 
 recording_url = st.text_input("Recording URL", placeholder="https://any-public-domain.com/recording.mp3")
 language = st.selectbox("Language (optional, auto-detected if blank)", ["Auto", "hi", "en"])
@@ -33,7 +33,7 @@ if st.button("Generate transcription", type="primary", disabled=not recording_ur
         else:
             data = r.json()
             st.session_state["last_result"] = data
-            st.success(f"Completed. DB saved: {data.get('database_saved')}")
+            st.success(f"Completed. database_saved: {data.get('database_saved')}")
     except requests.RequestException as e:
         st.error(f"Request failed: {e}")
 
@@ -98,14 +98,4 @@ if data:
 
 st.divider()
 st.subheader("Fetch existing transcription")
-fetch_id = st.text_input("Call ID")
-if st.button("Fetch by call_id", disabled=not fetch_id):
-    try:
-        r = requests.get(f"{base}/transcriptions/{fetch_id}", headers=headers, timeout=60)
-        if r.status_code >= 400:
-            st.error(f"API error {r.status_code}: {r.text}")
-        else:
-            st.session_state["last_result"] = r.json()
-            st.rerun()
-    except requests.RequestException as e:
-        st.error(f"Request failed: {e}")
+st.info("Unavailable in stateless mode: transcriptions are not stored in a database.")

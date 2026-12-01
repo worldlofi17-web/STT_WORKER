@@ -1,5 +1,4 @@
-﻿import ipaddress
-import json
+import ipaddress
 import logging
 import os
 import secrets
@@ -14,13 +13,11 @@ from urllib.parse import urljoin, urlsplit
 
 import av
 import numpy as np
-import mysql.connector
 import requests
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
 from faster_whisper import WhisperModel
 from faster_whisper.vad import VadOptions, get_speech_timestamps
-from mysql.connector import pooling
 from pydantic import BaseModel, ConfigDict, Field
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
@@ -31,7 +28,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("stt-worker")
 
 MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
-ALLOWED_MODELS = {"large-v3", "large-v3-turbo", "medium", "small"}
+ALLOWED_MODELS = {"large-v3", "large-v3-turbo", "medium", "small", "base", "tiny"}
 if MODEL not in ALLOWED_MODELS:
     logger.warning("WHISPER_MODEL=%s not in allowed set %s; using as-is", MODEL, sorted(ALLOWED_MODELS))
 COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
@@ -45,12 +42,6 @@ DOWNLOAD_WALL_TIMEOUT = int(os.getenv("DOWNLOAD_WALL_TIMEOUT", "90"))
 MAX_DURATION_SECONDS = int(os.getenv("MAX_DURATION_SECONDS", "1800"))
 MAX_CONCURRENT_TRANSCRIPTIONS = max(1, int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "1")))
 LOW_CONFIDENCE_AVG_LOGPROB = float(os.getenv("LOW_CONFIDENCE_AVG_LOGPROB", "-1.0"))
-DB_MAX_RETRIES = int(os.getenv("DB_MAX_RETRIES", "2"))
-MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
-MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
-MYSQL_USER = os.getenv("MYSQL_USER", "root")
-MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "Solu@8957")
-MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "stt_worker")
 SUPPORTED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".wma", ".webm", ".mp4", ".mpeg", ".mpga"}
 BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
 
@@ -58,8 +49,6 @@ _model = None
 _model_error = None
 _model_lock = threading.Lock()
 _transcribe_semaphore = threading.Semaphore(MAX_CONCURRENT_TRANSCRIPTIONS)
-_db_pool = None
-_db_pool_lock = threading.Lock()
 
 
 class TranscribeRequest(BaseModel):
@@ -235,11 +224,6 @@ def _load_model():
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    try:
-        init_db()
-        logger.info("MySQL ready database=%s", MYSQL_DATABASE)
-    except Exception:
-        logger.exception("MySQL initialization failed")
     try:
         _load_model()
     except Exception:
@@ -603,237 +587,7 @@ def analyze_audio(audio_path: str, duration: float, segments: list[dict[str, Any
     return audio_metrics, vad
 
 
-_DB_COLUMNS = [
-    "call_id",
-    "external_call_id",
-    "recording_url",
-    "recording_reference",
-    "transcript",
-    "segments",
-    "vad",
-    "audio_metrics",
-    "quality",
-    "api_response",
-    "language",
-    "language_probability",
-    "model_name",
-    "processing_time_seconds",
-    "processing_status",
-    "error_details",
-    "needs_review",
-    "duration_seconds",
-]
-_JSON_COLUMNS = ("segments", "vad", "audio_metrics", "quality", "api_response")
-
-_CREATE_DATABASE_SQL = (
-    "CREATE DATABASE IF NOT EXISTS `{db}` "
-    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-)
-
-_CREATE_TABLE_SQL = """
-CREATE TABLE IF NOT EXISTS transcriptions (
-    call_id VARCHAR(255) NOT NULL PRIMARY KEY,
-    external_call_id VARCHAR(255) NULL,
-    recording_url TEXT NOT NULL,
-    recording_reference TEXT NULL,
-    transcript LONGTEXT NOT NULL,
-    segments JSON NOT NULL,
-    vad JSON NOT NULL,
-    audio_metrics JSON NOT NULL,
-    quality JSON NOT NULL,
-    api_response JSON NOT NULL,
-    language VARCHAR(32) NULL,
-    language_probability DOUBLE NULL,
-    model_name VARCHAR(128) NULL,
-    processing_time_seconds DOUBLE NULL,
-    processing_status VARCHAR(32) NOT NULL DEFAULT 'completed',
-    error_details TEXT NULL,
-    needs_review BOOLEAN NOT NULL DEFAULT TRUE,
-    duration_seconds DOUBLE NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    INDEX transcriptions_external_call_id_idx (external_call_id),
-    INDEX transcriptions_created_at_idx (created_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-"""
-
-_UPSERT_SQL = (
-    "INSERT INTO transcriptions ({cols}) VALUES ({placeholders}) "
-    "ON DUPLICATE KEY UPDATE {updates}, updated_at=CURRENT_TIMESTAMP"
-).format(
-    cols=", ".join(f"`{c}`" for c in _DB_COLUMNS),
-    placeholders=", ".join(["%s"] * len(_DB_COLUMNS)),
-    updates=", ".join(f"`{c}`=VALUES(`{c}`)" for c in _DB_COLUMNS if c != "call_id"),
-)
-
-
-def _connect(database: str | None = None):
-    kwargs = {
-        "host": MYSQL_HOST,
-        "port": MYSQL_PORT,
-        "user": MYSQL_USER,
-        "password": MYSQL_PASSWORD,
-        "charset": "utf8mb4",
-        "use_unicode": True,
-        "connection_timeout": 10,
-    }
-    if database:
-        kwargs["database"] = database
-    return mysql.connector.connect(**kwargs)
-
-
-def init_db():
-    if not MYSQL_DATABASE.replace("_", "").isalnum():
-        raise RuntimeError(f"Invalid MYSQL_DATABASE name: {MYSQL_DATABASE!r}")
-    conn = _connect()
-    try:
-        cur = conn.cursor()
-        cur.execute(_CREATE_DATABASE_SQL.format(db=MYSQL_DATABASE))
-        conn.commit()
-        cur.close()
-    finally:
-        conn.close()
-    conn = _connect(MYSQL_DATABASE)
-    try:
-        cur = conn.cursor()
-        cur.execute(_CREATE_TABLE_SQL)
-        conn.commit()
-        cur.close()
-    finally:
-        conn.close()
-
-
-def _get_db_pool() -> pooling.MySQLConnectionPool:
-    global _db_pool
-    if _db_pool is not None:
-        return _db_pool
-    with _db_pool_lock:
-        if _db_pool is None:
-            _db_pool = pooling.MySQLConnectionPool(
-                pool_name="stt_worker_pool",
-                pool_size=max(1, int(os.getenv("MYSQL_POOL_SIZE", "5"))),
-                pool_reset_session=True,
-                host=MYSQL_HOST,
-                port=MYSQL_PORT,
-                user=MYSQL_USER,
-                password=MYSQL_PASSWORD,
-                database=MYSQL_DATABASE,
-                charset="utf8mb4",
-                use_unicode=True,
-            )
-    return _db_pool
-
-
-def get_db():
-    last_err = None
-    for attempt in range(DB_MAX_RETRIES + 1):
-        try:
-            return _get_db_pool().get_connection()
-        except Exception as e:
-            last_err = e
-            if attempt < DB_MAX_RETRIES:
-                time.sleep(0.5 * (attempt + 1))
-    logger.exception("Database connection failed: %s", last_err)
-    raise HTTPException(500, f"Database connection failed: {type(last_err).__name__}")
-
-
-def _payload_values(payload: dict[str, Any]) -> list[Any]:
-    try:
-        row: dict[str, Any] = {
-            "call_id": payload.get("call_id"),
-            "external_call_id": payload.get("external_call_id"),
-            "recording_url": payload.get("recording_url") or "",
-            "recording_reference": payload.get("recording_reference"),
-            "transcript": payload.get("transcript") or "",
-            "segments": json.dumps(payload.get("segments") or [], ensure_ascii=False),
-            "vad": json.dumps(payload.get("vad") or {}, ensure_ascii=False),
-            "audio_metrics": json.dumps(payload.get("audio_metrics") or {}, ensure_ascii=False),
-            "quality": json.dumps(payload.get("quality") or {}, ensure_ascii=False),
-            "api_response": json.dumps(payload.get("api_response") or {}, ensure_ascii=False),
-            "language": payload.get("language"),
-            "language_probability": payload.get("language_probability"),
-            "model_name": payload.get("model_name"),
-            "processing_time_seconds": payload.get("processing_time_seconds"),
-            "processing_status": payload.get("processing_status") or "completed",
-            "error_details": payload.get("error_details"),
-            "needs_review": 1 if payload.get("needs_review", True) else 0,
-            "duration_seconds": payload.get("duration_seconds"),
-        }
-    except (TypeError, ValueError) as e:
-        raise HTTPException(500, f"Database payload serialization failed: {e}")
-    return [row.get(c) for c in _DB_COLUMNS]
-
-
-def db_upsert(payload: dict[str, Any]):
-    values = _payload_values(payload)
-    last_err = None
-    for attempt in range(DB_MAX_RETRIES + 1):
-        conn = None
-        cursor = None
-        try:
-            conn = get_db()
-            cursor = conn.cursor()
-            cursor.execute(_UPSERT_SQL, values)
-            conn.commit()
-            return True
-        except Exception as e:
-            last_err = e
-            if conn is not None:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            if attempt < DB_MAX_RETRIES:
-                time.sleep(0.5 * (attempt + 1))
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-    logger.exception("Database upsert failed: %s", last_err)
-    raise HTTPException(500, f"Database storage failed: {type(last_err).__name__}")
-
-
-def db_fetch(call_id: str):
-    conn = None
-    cursor = None
-    try:
-        conn = get_db()
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("SELECT * FROM transcriptions WHERE call_id = %s LIMIT 1", (call_id,))
-        row = cursor.fetchone()
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Database fetch failed")
-        raise HTTPException(500, "Database fetch failed")
-    finally:
-        if cursor is not None:
-            try:
-                cursor.close()
-            except Exception:
-                pass
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-    if not row:
-        return None
-    for col in _JSON_COLUMNS:
-        val = row.get(col)
-        if isinstance(val, (str, bytes)):
-            try:
-                row[col] = json.loads(val)
-            except Exception:
-                pass
-    return row
+# Database storage is intentionally disabled in stateless mode.
 
 
 def decode_audio_info(audio_path: str) -> tuple[float, int]:
@@ -944,33 +698,7 @@ def transcribe_audio(audio_path: str, language: str | None):
     return rows, info
 
 
-def make_storage_payload(response: dict[str, Any], recording_url: str) -> dict[str, Any]:
-    # Never persist query params or signed URL secrets.
-    sanitized_url = urlsplit(recording_url)._replace(query="", fragment="").geturl()
-    return {
-        "call_id": response["call_id"],
-        "recording_url": sanitized_url,
-        "recording_reference": sanitized_url,
-        "transcript": response.get("transcript", ""),
-        "segments": response.get("segments", []),
-        "vad": response.get("vad", {}),
-        "audio_metrics": response.get("audio_metrics", {}),
-        "quality": {
-            "needs_review": any(bool(s.get("needs_review")) for s in response.get("segments", [])) or not bool(response.get("transcript", "").strip()),
-            "low_confidence_segments": sum(1 for s in response.get("segments", []) if s.get("needs_review")),
-            "speaker_identification_available": False,
-        },
-        "api_response": response,
-        "language": response.get("language"),
-        "language_probability": getattr(response.get("_info", None), "language_probability", None) if isinstance(response.get("_info"), object) else None,
-        "model_name": MODEL,
-        "processing_time_seconds": response.get("processing_time_seconds"),
-        "processing_status": response.get("status", "completed"),
-        "error_details": response.get("error"),
-        "needs_review": any(bool(s.get("needs_review")) for s in response.get("segments", [])) or not bool(response.get("transcript", "").strip()),
-        "duration_seconds": response.get("audio_metrics", {}).get("duration_seconds"),
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
+
 @app.get("/", response_model=HealthResponse)
 def root_health():
     return {
@@ -1037,17 +765,6 @@ def transcribe(req: TranscribeRequest, _: bool = Depends(authorize)):
                 "processing_time_seconds": _round(time.monotonic() - started, 3),
                 "database_saved": False,
             }
-
-            payload = make_storage_payload(response, req.recording_url)
-            payload["language_probability"] = _round(getattr(info, "language_probability", None), 4) if getattr(info, "language_probability", None) is not None else None
-            db_upsert(payload)
-            response["database_saved"] = True
-            payload["api_response"] = response
-            payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            try:
-                db_upsert(payload)
-            except Exception:
-                logger.exception("Failed to update api_response database_saved flag")
             return response
 
     except HTTPException as e:
@@ -1060,13 +777,11 @@ def transcribe(req: TranscribeRequest, _: bool = Depends(authorize)):
         _transcribe_semaphore.release()
 
 
-@app.get("/transcriptions/{call_id}", responses={401: {"model": ErrorResponse}, 404: {"model": ErrorResponse}})
+@app.get(
+    "/transcriptions/{call_id}",
+    responses={401: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+)
 def get_transcript(call_id: str, _: bool = Depends(authorize)):
-    row = db_fetch(call_id)
-    if not row:
-        raise HTTPException(404, "Not found")
-    if isinstance(row.get("api_response"), dict):
-        return row["api_response"]
-    return row
+    raise HTTPException(503, "Transcription storage is unavailable in stateless mode")
 
 

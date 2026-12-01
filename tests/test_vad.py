@@ -1,4 +1,4 @@
-﻿import math
+import math
 import wave
 
 import numpy as np
@@ -79,19 +79,15 @@ def test_empty_audio_metrics(monkeypatch, tmp_path):
     assert vad["non_speech_segments"][0]["duration"] == 2.0
 
 
-def test_storage_payload_marks_review():
-    payload = main.make_storage_payload(
-        {
-            "call_id": "c1",
-            "status": "completed",
-            "transcript": "hi",
-            "segments": [{"needs_review": True, "text": "hi"}],
-            "vad": {},
-            "audio_metrics": {"duration_seconds": 1.0},
-            "processing_time_seconds": 0.1,
-        },
-        "https://example.com/audio.mp3?token=secret",
-    )
-    assert payload["needs_review"] is True
-    assert payload["quality"]["low_confidence_segments"] == 1
-    assert payload["recording_url"] == "https://example.com/audio.mp3"
+def test_quality_flags_can_be_derived_from_response():
+    response = {
+        "call_id": "c1",
+        "status": "completed",
+        "transcript": "hi",
+        "segments": [{"needs_review": True, "text": "hi"}],
+        "vad": {},
+        "audio_metrics": {"duration_seconds": 1.0},
+        "processing_time_seconds": 0.1,
+    }
+    needs_review = any(bool(s.get("needs_review")) for s in response["segments"]) or not bool(response["transcript"].strip())
+    assert needs_review is True

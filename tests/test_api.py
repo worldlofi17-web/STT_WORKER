@@ -58,21 +58,64 @@ def test_rejects_unsupported_scheme():
     assert ei.value.status_code == 400
 
 
-def test_make_storage_payload_strips_query():
-    payload = main.make_storage_payload(
-        {
-            "call_id": "c1",
-            "status": "completed",
-            "transcript": "hi",
-            "segments": [],
-            "vad": {},
-            "audio_metrics": {"duration_seconds": 1.0},
-            "processing_time_seconds": 0.1,
-        },
-        "https://example.com/audio.mp3?token=secret#frag",
-    )
-    assert payload["recording_url"] == "https://example.com/audio.mp3"
-    assert "token=secret" not in payload["recording_reference"]
+def test_transcriptions_unavailable_in_stateless_mode(monkeypatch):
+    monkeypatch.setenv("STT_API_KEY", "test")
+    client = TestClient(main.app)
+    r = client.get("/transcriptions/abc", headers={"x-api-key": "test"})
+    assert r.status_code == 503
+    assert "stateless" in r.json()["detail"].lower()
+
+
+def test_allowed_models_include_tiny_and_base():
+    assert "tiny" in main.ALLOWED_MODELS
+    assert "base" in main.ALLOWED_MODELS
+
+
+def test_transcribe_stateless_no_database(monkeypatch):
+    monkeypatch.setenv("STT_API_KEY", "test")
+    monkeypatch.setattr(main, "_model", object())
+    monkeypatch.setattr(main, "_model_error", None)
+    monkeypatch.setattr(main, "safe_download", lambda url, path: open(path, "wb").write(b"RIFF"))
+    monkeypatch.setattr(main, "decode_audio_info", lambda p: (1.0, 1))
+
+    class Info:
+        language = "en"
+        language_probability = 0.99
+
+    monkeypatch.setattr(main, "transcribe_audio", lambda p, lang: ([{"start": 0.0, "end": 1.0, "speaker": "unknown", "text": "hello", "avg_logprob": -0.1, "needs_review": False, "words": []}], Info()))
+    monkeypatch.setattr(main, "analyze_audio", lambda p, d, s: ({"duration_seconds": 1.0, "speech_duration_seconds": 1.0, "non_speech_duration_seconds": 0.0, "speech_percentage": 100.0, "non_speech_percentage": 0.0, "word_count": 1, "words_per_minute": 60.0, "initial_non_speech_seconds": 0.0, "final_non_speech_seconds": 0.0}, {"speech_segments": [], "non_speech_segments": [], "longest_non_speech_seconds": 0.0, "non_speech_count_over_3_seconds": 0, "non_speech_count_over_5_seconds": 0, "non_speech_count_over_10_seconds": 0}))
+    client = TestClient(main.app)
+    r = client.post("/transcribe", json={"recording_url": "https://example.com/a.wav", "language": None}, headers={"x-api-key": "test"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["database_saved"] is False
+    assert body["status"] == "completed"
+    assert body["transcript"] == "hello"
+    assert "segments" in body and "vad" in body and "audio_metrics" in body
+
+
+def test_transcribe_omitted_language_passes_none(monkeypatch):
+    monkeypatch.setenv("STT_API_KEY", "test")
+    monkeypatch.setattr(main, "_model", object())
+    monkeypatch.setattr(main, "_model_error", None)
+    monkeypatch.setattr(main, "safe_download", lambda url, path: open(path, "wb").write(b"x"))
+    monkeypatch.setattr(main, "decode_audio_info", lambda p: (1.0, 1))
+    seen = {}
+
+    class Info:
+        language = "en"
+        language_probability = 0.9
+
+    def fake_transcribe(p, lang):
+        seen["lang"] = lang
+        return ([{"start": 0.0, "end": 1.0, "speaker": "unknown", "text": "hi", "avg_logprob": -0.1, "needs_review": False, "words": []}], Info())
+
+    monkeypatch.setattr(main, "transcribe_audio", fake_transcribe)
+    monkeypatch.setattr(main, "analyze_audio", lambda p, d, s: ({"duration_seconds": 1.0, "speech_duration_seconds": 1.0, "non_speech_duration_seconds": 0.0, "speech_percentage": 100.0, "non_speech_percentage": 0.0, "word_count": 1, "words_per_minute": 60.0, "initial_non_speech_seconds": 0.0, "final_non_speech_seconds": 0.0}, {"speech_segments": [], "non_speech_segments": [], "longest_non_speech_seconds": 0.0, "non_speech_count_over_3_seconds": 0, "non_speech_count_over_5_seconds": 0, "non_speech_count_over_10_seconds": 0}))
+    client = TestClient(main.app)
+    r = client.post("/transcribe", json={"recording_url": "https://example.com/a.wav"}, headers={"x-api-key": "test"})
+    assert r.status_code == 200
+    assert seen["lang"] is None
 
 
 def test_allows_nat64_with_public_embedded_ipv4():
