@@ -1,5 +1,6 @@
-﻿from fastapi.testclient import TestClient
+import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
 import main
 
@@ -76,7 +77,25 @@ def test_transcribe_stateless_no_database(monkeypatch):
     monkeypatch.setattr(main, "_model", object())
     monkeypatch.setattr(main, "_model_error", None)
     monkeypatch.setattr(main, "safe_download", lambda url, path: open(path, "wb").write(b"RIFF"))
-    monkeypatch.setattr(main, "decode_audio_info", lambda p: (1.0, 1))
+    monkeypatch.setattr(
+        main,
+        "decode_audio_pcm",
+        lambda p: (
+            np.zeros(16000, dtype="float32"),
+            {
+                "duration_seconds": 1.0,
+                "decoded_sample_rate": 16000,
+                "decoded_channels": 1,
+                "original_channels": 1,
+                "original_sample_rate": 16000,
+                "codec": "pcm_s16le",
+                "channel_layout": "mono",
+                "channel_energies": {},
+                "mono_source": "mono",
+                "container_duration_seconds": 1.0,
+            },
+        ),
+    )
 
     class Info:
         language = "en"
@@ -92,6 +111,11 @@ def test_transcribe_stateless_no_database(monkeypatch):
     assert body["status"] == "completed"
     assert body["transcript"] == "hello"
     assert "segments" in body and "vad" in body and "audio_metrics" in body
+    assert body["model"] == main.MODEL
+    assert body["audio_info"]["decoded_sample_rate"] == 16000
+    assert "parameters" in body["vad"]
+    assert "warnings" in body["quality"]
+    assert body["processing"]["vad_filter"] is True
 
 
 def test_transcribe_omitted_language_passes_none(monkeypatch):
@@ -99,7 +123,25 @@ def test_transcribe_omitted_language_passes_none(monkeypatch):
     monkeypatch.setattr(main, "_model", object())
     monkeypatch.setattr(main, "_model_error", None)
     monkeypatch.setattr(main, "safe_download", lambda url, path: open(path, "wb").write(b"x"))
-    monkeypatch.setattr(main, "decode_audio_info", lambda p: (1.0, 1))
+    monkeypatch.setattr(
+        main,
+        "decode_audio_pcm",
+        lambda p: (
+            np.zeros(16000, dtype="float32"),
+            {
+                "duration_seconds": 1.0,
+                "decoded_sample_rate": 16000,
+                "decoded_channels": 1,
+                "original_channels": 1,
+                "original_sample_rate": 16000,
+                "codec": "pcm_s16le",
+                "channel_layout": "mono",
+                "channel_energies": {},
+                "mono_source": "mono",
+                "container_duration_seconds": 1.0,
+            },
+        ),
+    )
     seen = {}
 
     class Info:
